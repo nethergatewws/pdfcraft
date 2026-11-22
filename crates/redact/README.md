@@ -161,10 +161,16 @@ This limits appearance generation; it is not a limit on the input PDF or the who
 
 Structure cleanup resolves named MCIDs and indirect content references. Form content
 references are updated to the cleaned copy; unchanged sibling descriptions remain. The structure
-tree's object references (`/OBJR`) to the annotations and form fields `apply` removes are dropped,
-as Sanitize drops them, so a full rewrite of a tagged PDF can't keep a removed comment or field value.
-A tree where that can't be done (an element written in place, or one too large to walk) makes
-`apply` fail with `RedactError::Tags` rather than leave the annotation reachable.
+tree's object references (`/OBJR`) to the annotations, form fields, images and forms `apply` removes
+are dropped, as Sanitize drops them, so a full rewrite of a tagged PDF can't keep a removed comment,
+field value or image. A tree where that can't be done (an element written in place, or one too large
+to walk) makes `apply` fail with `RedactError::Tags` rather than leave the annotation reachable.
+
+Form actions name what they act on by reference: a ResetForm or SubmitForm action's `/Fields` and a
+Hide action's `/T` lose the annotations and fields `apply` removes, wherever the action is (an
+annotation's `/A` or `/AA`, a page or the document, a `/Next` chain). Any other reference that would
+still keep a removed annotation or field in a full save makes `apply` fail with
+`RedactError::StillReferred`, which names the object holding it.
 
 Replacement descriptions (`/Alt`, `/ActualText`, `/E`) are removed from marked-content spans
 changed by cleanup, from every structure element above them (found through both `/P` and `/K`),
@@ -182,6 +188,13 @@ neither their own content nor a form without resources of its own drawn through 
 for the same reason, and a redacted page keeps a name under that rule too. Pages that aren't
 redacted are left untouched.
 
+A redacted page's content goes into new stream objects; the original stays only while another
+page lists it in `/Contents`. Any other reference to it that a full save would follow (a private
+catalog key, a structure element's `/Stm`, `/PieceInfo`, a resource name, the trailer) is pointed
+at the redacted copy, so a form XObject that is also a redacted page's content shows the redacted
+copy wherever it is drawn. A walk of what a full save writes then proves no such original is
+left, or `apply` fails with `RedactError::Residue` (#7922).
+
 ## Remove hidden information / Sanitize
 
 ```rust
@@ -193,7 +206,8 @@ sanitize::sanitize(&mut doc)?;                             // all of them
 Categories: metadata (`/Info`, XMP), file attachments, comments, form fields (flattened so the
 values stay visible), hidden text (render modes 3 and 7, or wholly off the page), hidden layers
 (content of off optional-content groups, then the groups), bookmarks, links/actions/JavaScript,
-and `/PieceInfo` private data. XMP metadata, private data, associated files (`/AF`) and
+and private data (`/PieceInfo`, prepress `/OPI` and `/Alternates`, and pages' thumbnails, `/Thumb`,
+which picture the page as it was). XMP metadata, private data other than thumbnails, associated files (`/AF`) and
 additional actions (`/AA`) are removed from every object reachable from the catalog that owns
 them (images, fonts, Forms, annotations and fields as well as the catalog and pages), never from
 name maps such as resource dictionaries. Content is read strictly: a page whose content can't be

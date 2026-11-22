@@ -957,3 +957,167 @@ fn many_names_of_a_redacted_image_are_unlinked_reading_inherited_forms_once() {
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
     assert!(!full_save_holds(&doc, b"IMAGESECRET"), "an alias kept the removed image reachable");
 }
+
+/// A page with `SECRETTOKEN` under the mark and `keepme` outside it, in content stream 4 0 R,
+/// which `catalog`, `resources` and `extra` may name again.
+fn content_named_again(catalog: &str, resources: &str, stream_keys: &str, extra: Vec<Vec<u8>>) -> Document {
+    let mut objs = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> {resources} >> >>")
+            .into_bytes(),
+        stream(stream_keys, b"BT /F1 10 Tf 100 100 Td (SECRETTOKEN) Tj ET BT /F1 10 Tf 100 200 Td (keepme) Tj ET"),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+    ];
+    objs.extend(extra);
+    let mut doc = pdf(objs);
+    mark(&mut doc, 0, &[[90.0, 90.0, 170.0, 115.0]], "");
+    doc
+}
+
+/// The page's original content stream is replaced, not changed, as another page may draw it:
+/// anything else that names it must not keep the unredacted bytes in a full save (#7922).
+#[test]
+fn a_redacted_pages_original_content_named_elsewhere_leaves_the_saved_file() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 300 300]";
+    let cases = [
+        ("a private catalog key", content_named_again("/VPriv << /Copy 4 0 R >>", "", "", vec![])),
+        (
+            "a structure element's /Stm",
+            content_named_again(
+                "/StructTreeRoot 7 0 R",
+                "",
+                "",
+                vec![
+                    b"<< /Type /StructTreeRoot /K 8 0 R >>".to_vec(),
+                    b"<< /Type /StructElem /S /Span /P 7 0 R /Pg 3 0 R /K << /Type /MCR /Pg 3 0 R /MCID 0 /Stm 4 0 R >> >>".to_vec(),
+                ],
+            ),
+        ),
+        ("a resource name nothing draws", content_named_again("", "/XObject << /Fq 4 0 R >>", form, vec![])),
+    ];
+    for (case, mut doc) in cases {
+        assert!(apply(&mut doc, None).unwrap().glyphs > 0, "{case}: nothing was redacted");
+        assert!(!full_save_holds(&doc, b"SECRETTOKEN"), "{case} keeps the original content stream");
+        assert!(full_save_holds(&doc, b"keepme"), "{case}: the text outside the mark is gone");
+    }
+}
+
+/// The control: another page draws the same content stream, so the original stays with it.
+#[test]
+fn a_content_stream_another_page_draws_stays_after_redaction() {
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R /VPriv << /Copy 5 0 R >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> >> >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> >> >>".to_vec(),
+        stream("", b"BT /F1 10 Tf 100 100 Td (SECRETTOKEN) Tj ET"),
+        FONT.replace("95 0 R", "7 0 R").into_bytes(),
+        widths(),
+    ]);
+    mark(&mut doc, 0, &[[90.0, 90.0, 170.0, 115.0]], "");
+    assert!(apply(&mut doc, None).unwrap().glyphs > 0);
+    assert!(!content(&doc, 0).contains("SECRETTOKEN"), "the marked page still shows it");
+    assert!(content(&doc, 1).contains("SECRETTOKEN"), "the unmarked page lost what it shows");
+}
+
+/// One page drawing `content` with font /F1 and `resources`, the page keys `page`, the catalog
+/// keys `catalog`, and `extra` from object 7 on.
+fn page_with(content: &[u8], catalog: &str, resources: &str, page: &str, extra: Vec<Vec<u8>>) -> Document {
+    let mut objs = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> {resources} >> {page} >>")
+            .into_bytes(),
+        stream("", content),
+        FONT.replace("95 0 R", "6 0 R").into_bytes(),
+        widths(),
+    ];
+    objs.extend(extra);
+    pdf(objs)
+}
+
+/// A reset button the mark misses lists the redacted field in its action's `/Fields` (#7885): that
+/// reference must not keep the field and its value in the saved file.
+#[test]
+fn a_redacted_field_a_reset_button_names_leaves_the_saved_file() {
+    let mut doc = page_with(
+        b"",
+        "/AcroForm << /Fields [7 0 R 8 0 R] >>",
+        "",
+        "/Annots [7 0 R 8 0 R]",
+        vec![
+            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (ssn) /V (SSNSECRETV06) /Rect [10 50 100 70] /P 3 0 R >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (reset) /Rect [200 200 250 220] /P 3 0 R /A << /S /ResetForm /Fields [7 0 R] >> >>"
+                .to_vec(),
+        ],
+    );
+    mark(&mut doc, 0, &[[0.0, 40.0, 120.0, 80.0]], "");
+    assert_eq!(apply(&mut doc, None).unwrap().fields, 1);
+    assert!(pdfcraft_forms::fields(&doc).iter().any(|f| f.name == "reset"), "the button the mark misses stays");
+    assert!(!full_save_holds(&doc, b"SSNSECRETV06"), "the reset action kept the redacted field");
+}
+
+/// A link the mark misses hides a comment under it (a Hide action's `/T`, #7885): the comment and
+/// its text must not stay in the saved file.
+#[test]
+fn a_redacted_comment_a_hide_action_names_leaves_the_saved_file() {
+    let mut doc = page_with(
+        b"",
+        "",
+        "",
+        "/Annots [7 0 R 8 0 R]",
+        vec![
+            b"<< /Type /Annot /Subtype /FreeText /Rect [10 50 100 70] /Contents (HIDESECRETNOTE) /DA (/Helv 10 Tf 0 g) >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Link /Rect [200 200 250 220] /A << /S /Hide /T 7 0 R >> >>".to_vec(),
+        ],
+    );
+    mark(&mut doc, 0, &[[0.0, 40.0, 120.0, 80.0]], "");
+    apply(&mut doc, None).unwrap();
+    assert!(!full_save_holds(&doc, b"HIDESECRETNOTE"), "the hide action kept the redacted comment");
+}
+
+/// A figure tags the form the mark covers through an object reference (`/OBJR`, #7885): the
+/// original form, its text included, must not stay in the saved file.
+#[test]
+fn a_redacted_form_a_figure_tags_leaves_the_saved_file() {
+    let mut doc = page_with(
+        b"/Fm Do",
+        "/StructTreeRoot 9 0 R /MarkInfo << /Marked true >>",
+        "/XObject << /Fm 7 0 R >>",
+        "",
+        vec![
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >>",
+                b"BT /F1 10 Tf 20 60 Td (OBJRFORMSECRET) Tj ET",
+            ),
+            b"<< /Type /StructElem /S /Figure /P 9 0 R /Pg 3 0 R /K << /Type /OBJR /Obj 7 0 R /Pg 3 0 R >> >>".to_vec(),
+            b"<< /Type /StructTreeRoot /K [8 0 R] >>".to_vec(),
+        ],
+    );
+    mark(&mut doc, 0, &[[0.0, 40.0, 120.0, 80.0]], "");
+    apply(&mut doc, None).unwrap();
+    assert!(!full_save_holds(&doc, b"OBJRFORMSECRET"), "the figure's object reference kept the original form");
+}
+
+/// Any other reference that keeps a removed comment, here a rendition action's `/AN`, refuses the
+/// redaction, naming the object that holds it, and leaves the document as it was.
+#[test]
+fn a_removed_comment_another_reference_keeps_refuses_the_redaction() {
+    let mut doc = page_with(
+        b"",
+        "",
+        "",
+        "/Annots [7 0 R 8 0 R]",
+        vec![
+            b"<< /Type /Annot /Subtype /FreeText /Rect [10 50 100 70] /Contents (KEPTSECRETNOTE) /DA (/Helv 10 Tf 0 g) >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Link /Rect [200 200 250 220] /A << /S /Rendition /OP 0 /AN 7 0 R >> >>".to_vec(),
+        ],
+    );
+    mark(&mut doc, 0, &[[0.0, 40.0, 120.0, 80.0]], "");
+    let before = marks(&doc).len();
+    let refused = apply(&mut doc, None);
+    assert!(matches!(refused, Err(RedactError::StillReferred { removed: 7, by: Some(8) })), "{refused:?}");
+    assert_eq!(marks(&doc).len(), before, "a refused redaction changes nothing");
+}

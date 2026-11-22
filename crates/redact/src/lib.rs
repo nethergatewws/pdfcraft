@@ -11,7 +11,8 @@
 //!
 //! A verification pass then re-reads every redacted page; if any glyph or inline image is still
 //! under a region the whole operation fails (callers keep the previous document: fail-closed).
-//! Finally, document metadata (`/Info` entries, XMP) that repeats the removed text is removed.
+//! Finally, document metadata (`/Info` entries, XMP) that repeats the removed text is removed, and
+//! so is the catalog's and pages' XMP that carries a thumbnail of a page as it was.
 //! Places it leaves as they are (bookmark titles, attachments, remaining comments, other XMP)
 //! are only counted when they still hold that text ([`Report::still_holding`]). Last, a shared
 //! JBIG2 symbol dictionary (`/JBIG2Globals`) that anything gone by then used leaves the file too:
@@ -30,9 +31,11 @@ mod identification;
 mod image;
 mod interp;
 mod metadata;
+mod originals;
 mod overlay;
 mod pattern_guard;
 pub mod patterns;
+mod reachable;
 pub mod sanitize;
 mod tags;
 #[cfg(test)]
@@ -83,6 +86,13 @@ pub enum RedactError {
     Pattern { page: usize, reason: PatternProblem },
     #[error("{0}")]
     Undrawable(String),
+    /// The document keeps pages out of the page tree as page templates (`/Names /Templates`, or
+    /// `/Names /Pages` naming a page the tree doesn't hold). Redaction reaches only the page
+    /// tree, so text a mark removes could stay on a template and in the saved file (#7919).
+    #[error(
+        "the document has {0} page template(s) kept off its pages, which redaction can't reach, so what the marks remove could stay in the file on them; nothing was changed. Remove hidden information (Form fields) removes them; then apply again"
+    )]
+    HiddenTemplates(usize),
     #[error(
         "page {0} has vertical-writing text while a redaction mark is pending, and PdfCraft cannot tell whether that text lies under the mark yet, so nothing was changed"
     )]
@@ -121,6 +131,11 @@ pub enum RedactError {
     /// them: 0 when only something else keeps them.
     #[error("{}", shared_jbig2_text(*.0))]
     SharedJbig2Globals(usize),
+    /// An annotation or form field that redaction removed is still referred to by object `by` (by
+    /// the trailer when `None`), through a reference redaction doesn't clean, so a full save would
+    /// keep it and what it holds (#7885).
+    #[error("{}", still_referred_text(*removed, *by))]
+    StillReferred { removed: u32, by: Option<u32> },
     /// Finding what shares JBIG2 symbol data with what is being removed would read more of the file
     /// than one run allows (`globals::RUN_BUDGET`): its images and parameters refer to the same
     /// objects in more ways than are checked, or hold more than is decoded. Removing hidden
@@ -137,6 +152,14 @@ pub enum RedactError {
     Form(#[from] pdfcraft_forms::FormError),
     #[error(transparent)]
     Cos(#[from] pdfcraft_cos::CosError),
+}
+
+/// [`RedactError::StillReferred`]'s text, which says what keeps the removed object.
+fn still_referred_text(removed: u32, by: Option<u32>) -> String {
+    let holder = by.map_or_else(|| "the document trailer".to_string(), |by| format!("object {by}"));
+    format!(
+        "object {removed}, which the redaction removes, is still referred to by {holder}, so a saved file would keep it and the text it holds; nothing was changed"
+    )
 }
 
 /// [`RedactError::SharedJbig2Globals`]'s text, which says what keeps the data.
@@ -224,7 +247,9 @@ pub struct Report {
     /// only streams a check for text left under the marks may skip: an input stream labelled
     /// like an overlay (`/PCMark /Redaction`) is checked like any other.
     pub overlays: Vec<ObjRef>,
-    /// Document information entries and XMP streams removed because they held redacted text.
+    /// Document information entries and XMP streams removed because they held redacted text,
+    /// and the catalog's and pages' XMP streams removed because they carried a thumbnail, a
+    /// picture of a page as it was (#7921).
     pub metadata: usize,
     /// What became of the PDF/A and PDF/UA identification when the catalog's XMP packet was
     /// removed: written back in a packet of its own, or lost (see [`Identification`]).
@@ -579,6 +604,12 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
             pdfcraft_fonts::undrawable_message(&format!("the overlay text of a redaction mark on page {}", m.page + 1), c)
         )));
     }
+    // Pages kept off the page tree are not redacted below, yet a full save writes them: one can
+    // repeat what a mark removes, or share the content stream a marked page had.
+    let templates = sanitize::hidden_templates(doc).0;
+    if templates > 0 {
+        return Err(RedactError::HiddenTemplates(templates));
+    }
     let kept_before = globals::kept(doc)?;
     let mut report = Report { marks: chosen.len(), ..Report::default() };
     // `marks` visits pages in order. Keep slices of that order for appearance generation,
@@ -620,6 +651,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         removed_appearances: HashSet::new(),
         appearance_scan_limit: false,
         pruned_patterns: Vec::new(),
+        replaced_contents: Vec::new(),
     };
     for &(pi, page_marks) in &groups {
         let page = pdfcraft_model::pages(doc).swap_remove(pi);
@@ -642,6 +674,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         mut removed_appearances,
         mut appearance_scan_limit,
         pruned_patterns,
+        replaced_contents,
         ..
     } = applying;
 
@@ -728,8 +761,12 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     }
 
     // 3. Form fields with a widget under a mark (all their widgets go).
+    // The fields deleted and their ancestors: an ancestor left without kids goes with its field,
+    // and can hold the value the field inherited.
+    let mut deleted_fields: HashSet<ObjRef> = HashSet::new();
     for field in &doomed_fields {
         if pdfcraft_forms::fields(doc).iter().any(|f| f.obj == *field) {
+            deleted_fields.extend(field_and_ancestors(doc, *field));
             pdfcraft_forms::delete_field_object(doc, *field)?;
             report.fields += 1;
         }
@@ -762,8 +799,11 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // 3a. A tagged PDF's structure tree still points at the removed comments and widgets
     // (`/OBJR`, #2874): drop those references, or a full rewrite keeps them reachable, the
     // comment text and the field value included. Widgets of a removed field on other pages count.
+    // The images and forms the rewrite dropped or replaced count too: a figure's `/OBJR` would keep
+    // the original's samples or text (#7885).
     let gone: HashSet<ObjRef> = listed_before.difference(&listed_annotations(doc)).copied().collect();
-    report.tags += tags::drop_object_refs(doc, &gone)?;
+    let untagged: HashSet<ObjRef> = gone.iter().chain(&doomed_xobjects).copied().collect();
+    report.tags += tags::drop_object_refs(doc, &untagged)?;
 
     // 3b. An XFA form mirrors its field values in the /XFA datasets packet, and a relayout
     // rebuilds fields and pages from that packet, so deleting the AcroForm field alone leaves the
@@ -775,6 +815,18 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         let r = pdfcraft_xfa::strip(doc).map_err(|e| pdfcraft_edit::EditError::Invalid(e.to_string()))?;
         report.xfa_removed = !r.packets.is_empty();
     }
+
+    // 3c. Form actions name the annotations and fields they reset, submit or hide by reference
+    // (#7885): those references go, and any other reference that would keep a removed annotation
+    // or field in a full save refuses the redaction. Images and forms aren't checked here: one
+    // another page still draws stays on purpose.
+    let in_form: HashSet<ObjRef> = if deleted_fields.is_empty() {
+        HashSet::new()
+    } else {
+        pdfcraft_forms::fields(doc).iter().flat_map(|f| field_and_ancestors(doc, f.obj)).collect()
+    };
+    let removed: HashSet<ObjRef> = gone.into_iter().chain(deleted_fields.into_iter().filter(|f| !in_form.contains(f))).collect();
+    reachable::drop_action_targets(doc, &removed)?;
 
     // 4. The boxes.
     for (pi, content) in overlays {
@@ -788,6 +840,9 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     interp::unlink_doomed(doc, &doomed_xobjects, &retired_properties)?;
     // Likewise a pruned pattern: a /Pages node above the page can still name its cell.
     interp::unlink_pruned_patterns(doc, &pruned_patterns)?;
+    // And a page's original content stream: no page draws it now, but a private key, a structure
+    // element's /Stm or a resource name nothing draws would keep the unredacted bytes (#7922).
+    originals::release(doc, &replaced_contents)?;
 
     // 5. Verify: nothing readable may remain under a region.
     let mut residue = 0;
@@ -848,6 +903,17 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     Ok(report)
 }
 
+/// Field `field` and the fields above it through `/Parent`, as deep as the form deletes them.
+fn field_and_ancestors(doc: &Document, field: ObjRef) -> Vec<ObjRef> {
+    let mut chain = vec![field];
+    let mut parent = doc.get(field).as_dict().and_then(|d| d.reference(b"Parent"));
+    while let Some(p) = parent.filter(|p| chain.len() <= 64 && !chain.contains(p)) {
+        chain.push(p);
+        parent = doc.get(p).as_dict().and_then(|d| d.reference(b"Parent"));
+    }
+    chain
+}
+
 /// What applying the marks collects across pages.
 struct Applying {
     report: Report,
@@ -873,6 +939,8 @@ struct Applying {
     appearance_scan_limit: bool,
     /// Pattern objects pruned from a page's resources, which page-tree nodes may still name.
     pruned_patterns: Vec<ObjRef>,
+    /// Each original content stream of a redacted page, with the redacted copy that replaced it.
+    replaced_contents: Vec<(ObjRef, ObjRef)>,
 }
 
 /// Step 1 for one page: rewrites its content so nothing readable stays under a mark, and cleans the tags it no longer shows.
@@ -883,7 +951,18 @@ fn redact_page_content(
     page: &pdfcraft_model::Page,
     rects: &[[f64; 4]],
 ) -> Result<(), RedactError> {
-    let Applying { report, doomed_xobjects, retired_properties, removed_text, removed_cut, removed_room, images, pruned_patterns, .. } = applying;
+    let Applying {
+        report,
+        doomed_xobjects,
+        retired_properties,
+        removed_text,
+        removed_cut,
+        removed_room,
+        images,
+        pruned_patterns,
+        replaced_contents,
+        ..
+    } = applying;
     // 1. Content.
     let mut budget = pdfcraft_cos::DecodeBudget::page();
     let (list, data) = page_streams_within(doc, &page.dict, pi, &mut budget)?;
@@ -936,7 +1015,11 @@ fn redact_page_content(
         // as plain drawn content but is no longer editable.
         dict.remove(b"PCAdded");
         // A new object: the original may be shared with other pages.
-        new_list[i] = Object::Ref(doc.add(Object::Stream(Stream::flate(dict, &bytes))));
+        let copy = doc.add(Object::Stream(Stream::flate(dict, &bytes)));
+        if let Some(original) = list[i].as_ref() {
+            replaced_contents.push((original, copy));
+        }
+        new_list[i] = Object::Ref(copy);
         changed = true;
     }
     if changed || !out.xobjects.is_empty() || !out.replaced.is_empty() {
@@ -974,6 +1057,9 @@ fn redact_page_content(
             },
             pi,
         )?;
+        // The ExtGState copies whose soft-mask group was rewritten, in place of the originals.
+        let states = interp::Replaced { added: &out.ext_gstates, names: &out.replaced_gstates, originals: &HashSet::new() };
+        interp::install_ext_gstates(doc, &mut budget, &mut res, &states, &cleaned_data)?;
         // A pattern this page selected but no surviving paint draws leaves its resources, so
         // its cell -- a content stream this pass does not enter -- cannot stay in the file.
         // A Type 3 glyph without resources paints with patterns nobody tracked: keep them all.

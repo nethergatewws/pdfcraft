@@ -19,7 +19,8 @@ pub enum Hidden {
     Attachments,
     /// Comments and markup annotations (with their pop-ups).
     Comments,
-    /// Interactive form fields (flattened: their appearance stays as page content).
+    /// Interactive form fields (flattened: their appearance stays as page content), and the page
+    /// templates a form keeps out of the page tree to add pages from.
     FormFields,
     /// Text drawn invisibly (render modes 3 and 7) or wholly off the page.
     HiddenText,
@@ -28,8 +29,9 @@ pub enum Hidden {
     Bookmarks,
     /// Links, actions (open action, additional actions, what bookmarks run) and document JavaScript.
     LinksActionsScripts,
-    /// Private data of other applications (`/PieceInfo`), and prepress data on images and Forms
-    /// (`/OPI`, `/Alternates`).
+    /// Private data of other applications (`/PieceInfo`), prepress data on images and Forms
+    /// (`/OPI`, `/Alternates`), and page thumbnails (`/Thumb`), which a producer stores as a
+    /// picture of the page as it was.
     PrivateData,
 }
 
@@ -143,6 +145,74 @@ fn name_tree_len_seen(doc: &Document, node: &Dict, depth: usize, seen: &mut std:
         }
     }
     n
+}
+
+/// The values of a name tree, within the budget of [`name_tree_len`], and whether the walk was
+/// cut short (so the tree may hold more than was read).
+fn name_tree_values(doc: &Document, node: &Dict) -> (Vec<Object>, bool) {
+    let (mut out, mut seen, mut visited) = (Vec::new(), std::collections::HashSet::new(), 0);
+    let cut = name_tree_values_seen(doc, node, 0, &mut seen, &mut visited, &mut out);
+    (out, cut)
+}
+
+fn name_tree_values_seen(
+    doc: &Document,
+    node: &Dict,
+    depth: usize,
+    seen: &mut std::collections::HashSet<ObjRef>,
+    visited: &mut usize,
+    out: &mut Vec<Object>,
+) -> bool {
+    *visited = visited.saturating_add(1);
+    if depth > 32 || *visited > NAME_TREE_NODE_BUDGET {
+        return true;
+    }
+    if let Some(names) = node.get(b"Names").map(|n| doc.resolve(n))
+        && let Some(names) = names.as_array()
+    {
+        out.extend(names.iter().skip(1).step_by(2).cloned());
+    }
+    let mut cut = false;
+    let kids = node.get(b"Kids").map(|k| doc.resolve(k));
+    for k in kids.as_deref().and_then(Object::as_array).map_or(&[][..], Vec::as_slice) {
+        if *visited > NAME_TREE_NODE_BUDGET {
+            return true;
+        }
+        let held;
+        let kid = match k {
+            Object::Ref(r) if !seen.insert(*r) => None,
+            Object::Ref(r) => {
+                held = doc.get(*r);
+                held.as_dict()
+            }
+            other => other.as_dict(),
+        };
+        match kid {
+            Some(kid) => cut |= name_tree_values_seen(doc, kid, depth + 1, seen, visited, out),
+            None => *visited = visited.saturating_add(1),
+        }
+    }
+    cut
+}
+
+/// Pages a form keeps out of the page tree (ISO 32000-2 §7.7.4, §12.7.7): every page the
+/// catalog's `/Names /Templates` tree names, and each page its `/Names /Pages` tree names that the
+/// page tree doesn't hold. Nothing that walks the pages reaches them, yet a full save writes them
+/// with whatever they hold (#7919). Returns how many there are (a tree too large to read whole
+/// counts one more), and whether the `/Pages` tree names any.
+pub(crate) fn hidden_templates(doc: &Document) -> (usize, bool) {
+    let Some(names) = catalog(doc).and_then(|(_, cat)| sub(doc, &cat, b"Names")) else { return (0, false) };
+    let is_page = |v: &Object| doc.resolve(v).as_dict().is_some();
+    let templates = sub(doc, &names, b"Templates").map_or(0, |t| {
+        let (values, cut) = name_tree_values(doc, &t);
+        values.iter().filter(|v| is_page(v)).count() + usize::from(cut)
+    });
+    let outside = sub(doc, &names, b"Pages").map_or(0, |t| {
+        let (values, cut) = name_tree_values(doc, &t);
+        let tree: std::collections::HashSet<ObjRef> = pdfcraft_model::pages(doc).into_iter().map(|p| p.obj).collect();
+        values.iter().filter(|v| is_page(v) && !v.as_ref().is_some_and(|r| tree.contains(&r))).count() + usize::from(cut)
+    });
+    (templates + outside, outside > 0)
 }
 
 /// The most distinct outline items one count reads, over all levels together.
@@ -417,6 +487,26 @@ fn strip_owned(o: &mut Object, role: Held, keys: &[&[u8]], depth: usize) {
             strip_owned(v, role.child(&k), keys, depth + 1);
         }
     }
+}
+
+/// The pages that hold a thumbnail (`/Thumb`), a picture of the page as it was whatever was removed
+/// from it since (#6749). Only a page's own entry is one: elsewhere `/Thumb` can be a name a
+/// producer chose (a collection item's field), so it is not swept like an [`OWNED`] key.
+///
+/// The page tree's leaves come from the page walk, which also finds leaves without `/Type /Page`.
+/// That walk stops at its limits and skips pages outside the tree, and a full save still keeps
+/// such a page when something else names it (a destination), so every object of the file that
+/// says it is a page is looked at as well.
+fn page_thumbnails(doc: &Document) -> Vec<ObjRef> {
+    let mut found: std::collections::BTreeSet<ObjRef> =
+        pdfcraft_model::pages(doc).into_iter().filter(|p| p.dict.contains(b"Thumb")).map(|p| p.obj).collect();
+    for num in doc.object_numbers() {
+        let r = ObjRef::new(num, doc.generation(num));
+        if doc.get(r).as_dict().is_some_and(|d| d.name(b"Type") == Some(b"Page") && d.contains(b"Thumb")) {
+            found.insert(r);
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Every value of `key` held outside a name map, as [`owners`] finds them: with the indirect
@@ -797,13 +887,14 @@ pub fn scan_only(doc: &Document, which: &[Hidden]) -> Vec<(Hidden, usize)> {
                 Hidden::Comments => annots().iter().filter(|a| is_comment(a.name(b"Subtype").unwrap_or(b""))).count(),
                 Hidden::FormFields => {
                     let n = pdfcraft_forms::fields(doc).len();
-                    if n > 0 {
+                    let form = if n > 0 {
                         n
                     } else if cat.contains(b"AcroForm") {
                         1
                     } else {
                         0
-                    }
+                    };
+                    form + hidden_templates(doc).0
                 }
                 Hidden::HiddenText => content_pass(&mut doc2, true, false, false).map(|(n, _)| n).unwrap_or(0),
                 Hidden::HiddenLayers => {
@@ -819,7 +910,7 @@ pub fn scan_only(doc: &Document, which: &[Hidden]) -> Vec<(Hidden, usize)> {
                         + sub(doc, names(), b"JavaScript").map_or(0, |t| name_tree_len(doc, &t))
                         + outline_action_count(doc, &cat)
                 }
-                Hidden::PrivateData => owned(Hidden::PrivateData),
+                Hidden::PrivateData => owned(Hidden::PrivateData) + page_thumbnails(doc).len(),
             };
             (h, n)
         })
@@ -986,6 +1077,7 @@ pub(crate) fn remove_counted(
         crate::tags::drop_object_refs(doc, &gone)?;
     }
     let off = hidden_layers(doc);
+    let pages_outside = which.contains(&Hidden::FormFields) && hidden_templates(doc).1;
     let mut cat = doc.get(root).as_dict().cloned().unwrap_or_default();
     let mut names = sub(doc, &cat, b"Names");
     for &h in which {
@@ -1042,6 +1134,22 @@ pub(crate) fn remove_counted(
             }
             Hidden::FormFields => {
                 cat.remove(b"AcroForm");
+                // Page templates go with the form: nothing above flattened or cleaned them, and
+                // their fields' values (a Password field's included) stay on them (#7919). Named
+                // visible pages keep their names unless one of the names is a hidden page.
+                if let Some(n) = names.as_mut() {
+                    n.remove(b"Templates");
+                    if pages_outside {
+                        n.remove(b"Pages");
+                    }
+                }
+            }
+            Hidden::PrivateData => {
+                for page in page_thumbnails(doc) {
+                    doc.update_dict(page, |d| {
+                        d.remove(b"Thumb");
+                    })?;
+                }
             }
             _ => {}
         }

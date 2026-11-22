@@ -246,8 +246,32 @@ impl crate::Document {
         image_budget: usize,
         image_work: &mut pdfcraft_cos::ImageBudget,
     ) -> (Vec<pdfcraft_export::Page>, Vec<usize>) {
-        let Some(cos) = self.editor.as_ref().map(|e| &e.cos) else { return (Vec::new(), Vec::new()) };
+        let Some(original) = self.editor.as_ref().map(|e| &e.cos) else { return (Vec::new(), Vec::new()) };
         let mut truncated = Vec::new();
+        // Content in layers that are off isn't shown, so it isn't exported either: a copy without
+        // it is read instead (Remove hidden information's hidden-layers removal). Where that
+        // removal refuses the document, the original is read and every page is reported as one
+        // whose export may differ from what is shown.
+        let without_hidden_layers;
+        // Only a document that defines layers (/OCProperties) can have any that are off.
+        let defines_layers = original.root().and_then(|r| original.get(r).as_dict().map(|c| c.contains(b"OCProperties"))).unwrap_or(false);
+        let hidden_layers = defines_layers
+            && pdfcraft_redact::sanitize::scan_only(original, &[pdfcraft_redact::sanitize::Hidden::HiddenLayers]).iter().any(|(_, n)| *n > 0);
+        let cos = if hidden_layers {
+            let mut copy = original.clone();
+            match pdfcraft_redact::sanitize::remove_hidden(&mut copy, &[pdfcraft_redact::sanitize::Hidden::HiddenLayers]) {
+                Ok(_) if pdfcraft_model::pages(&copy).len() == pdfcraft_model::pages(original).len() => {
+                    without_hidden_layers = copy;
+                    &without_hidden_layers
+                }
+                _ => {
+                    truncated.extend(0..self.info.pages.len());
+                    original
+                }
+            }
+        } else {
+            original
+        };
         // Each image object is encoded once and shared by every place that draws it.
         let mut encoded: HashMap<ObjRef, PreparedImage> = HashMap::new();
         let mut image_bytes = image_budget;
@@ -271,6 +295,11 @@ impl crate::Document {
                     .blocks
                     .into_iter()
                     .filter(|b| !b.text.trim().is_empty())
+                    // Text wholly off the visible page isn't shown, so it isn't exported.
+                    .filter(|b| {
+                        let r = visible_rect(b.rect);
+                        r[2] >= 0.0 && r[0] <= f64::from(info.width) && r[3] >= 0.0 && r[1] <= f64::from(info.height)
+                    })
                     .map(|b| {
                         let (bold, italic) = weight_and_slant(&b.base_font);
                         // `text` is trimmed; the editor text keeps the source's own spaces.
