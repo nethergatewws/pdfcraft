@@ -1,0 +1,72 @@
+name: CIS Windows build
+
+# Builds the Windows x64 installer (.msi) and portable zip for the CIS build of PdfCraft, signs
+# them when the Azure Artifact Signing secrets are set (packaging/windows/sign.ps1), and keeps
+# them as a downloadable artifact of the run. Nothing is published as a release.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [cis-public]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cis-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (MSVC, x64)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cis-windows-x64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cis-windows-x64-
+
+      - name: WiX v5
+        shell: pwsh
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Build, sign and package
+        shell: pwsh
+        env:
+          DIST: dist/release
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ secrets.AZURE_CERT_PROFILE }}
+        run: pwsh packaging/windows/package.ps1 -Arch x64
+
+      - name: Report signature
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/release -Filter *.msi | ForEach-Object {
+            $s = Get-AuthenticodeSignature $_.FullName
+            Write-Output "$($_.Name): $($s.Status) $($s.SignerCertificate.Subject)"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pdfcraft-cis-windows-x64
+          path: |
+            dist/release/*.msi
+            dist/release/*-portable.zip
+          retention-days: 30
